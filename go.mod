@@ -8,7 +8,7 @@ require (
 	github.com/miekg/dns v1.1.73
 	github.com/pires/go-proxyproto v0.16.0
 	github.com/prometheus/client_golang v1.25.0
-	github.com/quic-go/quic-go v0.66.0
+	github.com/quic-go/quic-go v0.64.1
 	github.com/things-go/go-socks5 v0.1.4
 	github.com/vnxme/hybrid v0.2.0
 	go.uber.org/zap v1.28.0
