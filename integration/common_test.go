@@ -13,7 +13,6 @@ import (
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"github.com/miekg/dns"
-	"github.com/quic-go/quic-go/http3"
 )
 
 // dnsQueryConfig contains DNS query parameters and a function for response message validation.
@@ -33,6 +32,8 @@ type dnsQueryConfig struct {
 	QueryType uint16
 	// DomainName must be a FQDN ending with a dot.
 	DomainName string
+	// KeepOpen leaves the client socket open until the test ends, so that its port isn't reused meanwhile.
+	KeepOpen bool
 
 	// Check validates a DNS response message.
 	Check func(*testing.T, *dns.Msg)
@@ -74,6 +75,8 @@ type udpExchangeConfig struct {
 
 	// Messages contains a list of byte sequences to send.
 	Messages [][]byte
+	// KeepOpen leaves the client socket open until the test ends, so that its port isn't reused meanwhile.
+	KeepOpen bool
 	// Check validates a UDP response message.
 	Check func(*testing.T, []byte, []byte)
 }
@@ -99,7 +102,11 @@ func exchangeUDP(t *testing.T, config *udpExchangeConfig) {
 		t.Errorf("%sdial UDP: %v", logPrefix, err)
 		return
 	}
-	defer func() { _ = conn.Close() }()
+	if config.KeepOpen {
+		t.Cleanup(func() { _ = conn.Close() })
+	} else {
+		defer func() { _ = conn.Close() }()
+	}
 
 	// Set a deadline so we don't block forever
 	_ = conn.SetDeadline(time.Now().Add(config.Timeout))
@@ -256,7 +263,19 @@ func queryDNS(t *testing.T, config *dnsQueryConfig) {
 	defer cancel()
 
 	// Make the client conduct the query
-	r, _, err := c.ExchangeContext(ctx, m, config.Address)
+	var r *dns.Msg
+	var err error
+	if config.KeepOpen {
+		var conn *dns.Conn
+		if conn, err = c.DialContext(ctx, config.Address); err != nil {
+			t.Errorf("%sdial DNS: %v", logPrefix, err)
+			return
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		r, _, err = c.ExchangeWithConnContext(ctx, m, conn)
+	} else {
+		r, _, err = c.ExchangeContext(ctx, m, config.Address)
+	}
 	if err != nil {
 		t.Errorf("%smake DNS query: %v", logPrefix, err)
 		return
@@ -268,20 +287,6 @@ func queryDNS(t *testing.T, config *dnsQueryConfig) {
 		check = provideDNSMessageCheck(config.QueryId, true, config.QueryType)
 	}
 	check(t, r)
-}
-
-// requestHTTP3 makes an HTTP/3 request.
-func requestHTTP3(t *testing.T, config *httpRequestConfig) {
-	t.Helper()
-
-	// Create an HTTP/3 transport
-	config.Transport = func() http.RoundTripper {
-		return &http3.Transport{
-			TLSClientConfig: config.TLSConfig,
-		}
-	}
-
-	requestHTTP(t, config)
 }
 
 // requestHTTP makes an HTTP request.
