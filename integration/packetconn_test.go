@@ -211,6 +211,31 @@ func startDNSServer(t *testing.T) string {
 	return pc.LocalAddr().String()
 }
 
+// newPCWQUICTransport returns a QUIC transport over a new UDP socket, along with the address given, resolved.
+//
+// The socket stays open until the test ends, like those of the other clients of the packet conn wrapper (see the
+// KeepOpen options), so that its port isn't handed to another client meanwhile. A flow of the wrapper outlives the
+// client socket it comes from until it idles out, and a new socket given a closed socket's port, which macOS does
+// at random among its ephemeral ports, lands in that flow, still served by the route it matched. E.g. QUIC packets
+// of an HTTP/3 client landing in a flow of an echo client are echoed back rather than reach the HTTP/3 server.
+func newPCWQUICTransport(t *testing.T, address string) (*quic.Transport, *net.UDPAddr, error) {
+	t.Helper()
+
+	addr, err := net.ResolveUDPAddr("udp", address)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve %s: %w", address, err)
+	}
+	pc, err := net.ListenUDP("udp", nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("listen UDP: %w", err)
+	}
+	tr := &quic.Transport{Conn: pc}
+	// Cleanups run last in, first out, so the transport is closed before its socket
+	t.Cleanup(func() { _ = pc.Close() })
+	t.Cleanup(func() { _ = tr.Close() })
+	return tr, addr, nil
+}
+
 // waitForPCWCert waits until Caddy completes a QUIC handshake on each of the addresses given. Caddy obtains and loads
 // its certificates in the background, so it may fail handshakes for a while once a config is loaded, for how long
 // depending on the machine, and the clients of a test don't retry.
@@ -218,8 +243,12 @@ func waitForPCWCert(t *testing.T, addresses ...string) {
 	t.Helper()
 
 	for _, address := range addresses {
+		tr, addr, err := newPCWQUICTransport(t, address)
+		if err != nil {
+			t.Fatalf("wait for a certificate: %v", err)
+		}
 		waitForPCWHandshake(t, func(ctx context.Context, tlsCfg *tls.Config) (*quic.Conn, error) {
-			return quic.DialAddr(ctx, address, tlsCfg, nil)
+			return tr.Dial(ctx, addr, tlsCfg, nil)
 		})
 	}
 }
@@ -257,9 +286,21 @@ func checkPCWHTTP3(t *testing.T, address, payload, body string) {
 
 		Method: "GET",
 		Url:    "https://" + address + "/?" + payload,
+		Transport: func() http.RoundTripper {
+			return &http3.Transport{
+				TLSClientConfig: provideTLSConfig(true, testPCWHostname),
+				Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+					tr, udpAddr, err := newPCWQUICTransport(t, addr)
+					if err != nil {
+						return nil, err
+					}
+					return tr.DialEarly(ctx, udpAddr, tlsCfg, cfg)
+				},
+			}
+		},
 	}
 	config.Check = provideHTTPResponseCheck(config.RequestId, 200, body+payload)
-	requestHTTP3(t, &config)
+	requestHTTP(t, &config)
 }
 
 // checkPCWDNS queries the given domain over DNS, expecting at least one record of the type queried.
@@ -274,6 +315,7 @@ func checkPCWDNS(t *testing.T, address, domain string, qType uint16) {
 		Address:    address,
 		QueryType:  qType,
 		DomainName: domain,
+		KeepOpen:   true, // See newPCWQUICTransport
 	}
 	config.Check = provideDNSMessageCheck(config.QueryId, true, qType)
 	queryDNS(t, &config)
@@ -288,6 +330,7 @@ func checkPCWEcho(t *testing.T, address string, delay time.Duration, messages ..
 		Timeout:    waitForUDPExchange + time.Duration(len(messages))*delay,
 		Delay:      delay,
 		Address:    address,
+		KeepOpen:   true, // See newPCWQUICTransport
 	}
 	for _, m := range messages {
 		config.Messages = append(config.Messages, []byte(m))
@@ -308,7 +351,7 @@ func checkPCWNoEcho(t *testing.T, m string) {
 	if err != nil {
 		t.Fatalf("dial UDP: %v", err)
 	}
-	defer func() { _ = c.Close() }()
+	t.Cleanup(func() { _ = c.Close() }) // See newPCWQUICTransport
 	if _, err = c.Write([]byte(m)); err != nil {
 		t.Fatalf("write UDP message: %v", err)
 	}
