@@ -16,13 +16,16 @@ package l4quic
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/quic-go/quic-go"
 	"go.uber.org/zap"
 
 	"github.com/mholt/caddy-l4/layer4"
@@ -165,6 +168,94 @@ func Test_MatchQUIC_DeadlineReturnsNotMatched(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Match returned err=%v for deadline-exceeded path; want nil so layer4 marks NotMatched and falls through (returning ErrConsumedAllPrefetchedBytes here would block the route loop until matchingTimeout)", err)
 	}
+}
+
+// Test_MatchQUIC_ClientHelloInTwoPackets asserts that MatchQUIC matches a ClientHello split across two
+// Initial packets, as Go's default X25519MLKEM768 key share makes it, however long the second packet
+// takes to arrive. quic-go (since v0.64) writes the ACK of the first packet on the connection's run
+// loop, so unless Match reads what the QUIC server writes to the synchronous pipe, the loop blocks
+// before it processes the second packet, and Accept() times out (issue #499).
+func Test_MatchQUIC_ClientHelloInTwoPackets(t *testing.T) {
+	isTesting = true
+	pkts := captureQUICInitials(t, "example.com", 2)
+
+	m := &MatchQUIC{MatchersRaw: map[string]json.RawMessage{
+		"sni": json.RawMessage(`["example.com"]`),
+	}}
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+	if err := m.Provision(ctx); err != nil {
+		t.Fatalf("Provision: %v", err)
+	}
+
+	match := func(gap time.Duration, pkts ...[]byte) bool {
+		in, out := newFakePacketConnPipe(&net.UDPAddr{}, nil)
+		defer func() {
+			_, _ = io.Copy(io.Discard, out)
+			_ = out.Close()
+		}()
+
+		cx := layer4.WrapConnection(out, []byte{}, zap.NewNop())
+		go func() {
+			for i, pkt := range pkts {
+				if i > 0 {
+					time.Sleep(gap)
+				}
+				if _, err := in.Write(pkt); err != nil {
+					break
+				}
+			}
+			_ = in.Close()
+		}()
+
+		matched, err := m.Match(cx)
+		if err != nil && !errors.Is(err, layer4.ErrConsumedAllPrefetchedBytes) {
+			t.Errorf("Match: unexpected error: %v", err)
+		}
+		return matched
+	}
+
+	// The test is only meaningful if the first packet doesn't carry the whole ClientHello
+	if match(0, pkts[0]) {
+		t.Skip("the ClientHello fits in a single Initial packet")
+	}
+
+	for _, gap := range []time.Duration{0, time.Millisecond, 10 * time.Millisecond} {
+		for i := 0; i < 5; i++ {
+			if !match(gap, pkts...) {
+				t.Fatalf("gap %v, run %d: matcher did not match a ClientHello split across two packets", gap, i)
+			}
+		}
+	}
+}
+
+// captureQUICInitials returns the first datagrams a quic-go client sends to start a new connection.
+func captureQUICInitials(t *testing.T, sni string, count int) [][]byte {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	defer func() { _ = pc.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_, _ = quic.DialAddr(ctx, pc.LocalAddr().String(),
+			&tls.Config{ServerName: sni, InsecureSkipVerify: true, NextProtos: []string{"h3"}}, nil) //nolint:gosec // no server to verify
+	}()
+
+	pkts := make([][]byte, 0, count)
+	buf := make([]byte, QUICPacketBytesMax)
+	for len(pkts) < count {
+		_ = pc.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, _, err := pc.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("ReadFrom: %v", err)
+		}
+		pkts = append(pkts, append([]byte(nil), buf[:n]...))
+	}
+	return pkts
 }
 
 // quicreach example.com --stats --unsecure --ip 127.0.0.1 --port 8443 [--alpn h3]

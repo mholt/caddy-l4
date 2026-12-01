@@ -134,6 +134,12 @@ func (m *MatchQUIC) Match(cx *layer4.Connection) (bool, error) {
 	// Create a new fakePacketConn pipe
 	serverFPC, clientFPC := newFakePacketConnPipe(&fakePipeAddr{ID: newRand(), TS: time.Now()}, nil)
 
+	// Discard whatever the QUIC server sends, e.g. the ACK of a first Initial packet that doesn't carry
+	// the whole ClientHello. The pipe is synchronous, and quic-go (since v0.64) writes such packets
+	// on the connection's run loop, so an unread write would block the loop before it processes
+	// the next Initial packets, and Accept would time out. The goroutine returns once the pipe is closed.
+	go func() { _, _ = io.Copy(io.Discard, clientFPC) }()
+
 	// Create a new quic.Transport
 	qTransport := quic.Transport{
 		Conn: serverFPC,
