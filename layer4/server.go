@@ -52,9 +52,28 @@ type Server struct {
 	// Maximum time connections have to complete the matching phase (the first terminal handler is matched). Default: 3s.
 	MatchingTimeout caddy.Duration `json:"matching_timeout,omitempty"`
 
-	logger        *zap.Logger
-	listenAddrs   []caddy.NetworkAddress
-	compiledRoute Handler
+	// KeepAliveInterval is the interval at which TCP keepalive probes are sent
+	// on accepted connections, once the first one was sent. If zero, the
+	// default is 15s. If negative, keepalive probes are disabled.
+	// The keepalive options only apply to TCP connections. If none of them is
+	// set, accepted connections keep Go's default: a probe after 15s idle,
+	// then every 15s, up to 9 probes.
+	KeepAliveInterval caddy.Duration `json:"keepalive_interval,omitempty"`
+
+	// KeepAliveIdle is the time a TCP connection must be idle before the first
+	// keepalive probe is sent. If zero, the default is 15s. If negative, the
+	// value of the socket is unchanged.
+	KeepAliveIdle caddy.Duration `json:"keepalive_idle,omitempty"`
+
+	// KeepAliveCount is the number of unanswered TCP keepalive probes after
+	// which a connection is dropped. If zero, the default is 9. If negative,
+	// the value of the socket is unchanged.
+	KeepAliveCount int `json:"keepalive_count,omitempty"`
+
+	logger          *zap.Logger
+	listenAddrs     []caddy.NetworkAddress
+	compiledRoute   Handler
+	keepAliveConfig *net.KeepAliveConfig
 }
 
 // Provision sets up the server.
@@ -67,6 +86,15 @@ func (s *Server) Provision(ctx caddy.Context, logger *zap.Logger) error {
 
 	if s.MatchingTimeout <= 0 {
 		s.MatchingTimeout = caddy.Duration(MatchingTimeoutDefault)
+	}
+
+	if s.KeepAliveInterval != 0 || s.KeepAliveIdle != 0 || s.KeepAliveCount != 0 {
+		s.keepAliveConfig = &net.KeepAliveConfig{
+			Enable:   s.KeepAliveInterval >= 0,
+			Idle:     time.Duration(s.KeepAliveIdle),
+			Interval: time.Duration(s.KeepAliveInterval),
+			Count:    s.KeepAliveCount,
+		}
 	}
 
 	repl := caddy.NewReplacer()
@@ -99,7 +127,33 @@ func (s *Server) serve(ln net.Listener) error {
 		if err != nil {
 			return err
 		}
+		s.setKeepAlive(conn)
 		go s.handle(conn)
+	}
+}
+
+// canSetKeepAliveConfig is implemented by TCP connections.
+type canSetKeepAliveConfig interface {
+	SetKeepAliveConfig(config net.KeepAliveConfig) error
+}
+
+// setKeepAlive applies the keepalive options to an accepted TCP connection.
+// It's done for each connection rather than through the listen config,
+// because Caddy keeps a listener open across config reloads, so that a
+// listen config would only apply once the socket is opened anew.
+func (s *Server) setKeepAlive(conn net.Conn) {
+	if s.keepAliveConfig == nil {
+		return
+	}
+	tconn, ok := conn.(canSetKeepAliveConfig)
+	if !ok {
+		return
+	}
+	if err := tconn.SetKeepAliveConfig(*s.keepAliveConfig); err != nil {
+		s.logger.Warn("unable to set keepalive for connection",
+			zap.String("remote", conn.RemoteAddr().String()),
+			zap.Error(err),
+		)
 	}
 }
 
@@ -182,6 +236,9 @@ func (s *Server) handle(conn net.Conn) {
 //	<address:port> [<address:port>] {
 //		idle_timeout <duration>
 //		matching_timeout <duration>
+//		keepalive_interval <duration>
+//		keepalive_idle <duration>
+//		keepalive_count <count>
 //		@a <matcher> [<matcher_args>]
 //		@b {
 //			<matcher> [<matcher_args>]
@@ -206,7 +263,8 @@ func (s *Server) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 		s.Listen = append(s.Listen, d.Val())
 	}
 
-	if err := ParseCaddyfileNestedRoutes(d, &s.Routes, &s.MatchingTimeout, &s.IdleTimeout); err != nil {
+	keepAlive := &keepAliveOptions{interval: &s.KeepAliveInterval, idle: &s.KeepAliveIdle, count: &s.KeepAliveCount}
+	if err := parseCaddyfileNestedRoutes(d, &s.Routes, &s.MatchingTimeout, &s.IdleTimeout, keepAlive); err != nil {
 		return err
 	}
 
