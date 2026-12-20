@@ -1,0 +1,59 @@
+{
+	layer4 {
+		:443 {
+			keepalive_interval 1m
+			keepalive_idle 5m
+			keepalive_count 3
+			route {
+				echo
+			}
+		}
+		:8080 {
+			keepalive_interval -1s
+			route {
+				echo
+			}
+		}
+	}
+}
+----------
+{
+	"apps": {
+		"layer4": {
+			"servers": {
+				"srv0": {
+					"listen": [
+						":443"
+					],
+					"routes": [
+						{
+							"handle": [
+								{
+									"handler": "echo"
+								}
+							]
+						}
+					],
+					"keepalive_interval": 60000000000,
+					"keepalive_idle": 300000000000,
+					"keepalive_count": 3
+				},
+				"srv1": {
+					"listen": [
+						":8080"
+					],
+					"routes": [
+						{
+							"handle": [
+								{
+									"handler": "echo"
+								}
+							]
+						}
+					],
+					"keepalive_interval": -1000000000
+				}
+			}
+		}
+	}
+}
