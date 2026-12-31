@@ -75,6 +75,56 @@ func parseLayer4(d *caddyfile.Dispenser, existingVal any) (any, error) {
 // ParseCaddyfileNestedRoutes parses the Caddyfile tokens for nested named matcher sets, handlers, idle and matching
 // timeouts, composes a list of route configurations, and adjusts the idle and matching timeouts.
 func ParseCaddyfileNestedRoutes(d *caddyfile.Dispenser, routes *RouteList, matchingTimeout *caddy.Duration, idleTimeout *caddy.Duration) error {
+	return parseCaddyfileNestedRoutes(d, routes, matchingTimeout, idleTimeout, nil)
+}
+
+// keepAliveOptions points to the TCP keepalive options of a server.
+type keepAliveOptions struct {
+	interval, idle *caddy.Duration
+	count          *int
+	parsed         map[string]bool
+}
+
+// isKeepAliveOption reports whether optionName is a keepalive option.
+func isKeepAliveOption(optionName string) bool {
+	return optionName == "keepalive_interval" || optionName == "keepalive_idle" || optionName == "keepalive_count"
+}
+
+// parse parses the value of the keepalive option at the position of the dispenser.
+func (k *keepAliveOptions) parse(d *caddyfile.Dispenser, optionName string) error {
+	if k.parsed[optionName] {
+		return d.Errf("duplicate option '%s'", optionName)
+	}
+	if d.CountRemainingArgs() > 1 || !d.NextArg() {
+		return d.ArgErr()
+	}
+	if optionName == "keepalive_count" {
+		count, err := strconv.Atoi(d.Val())
+		if err != nil {
+			return d.Errf("parsing option '%s' count: %v", optionName, err)
+		}
+		*k.count = count
+	} else {
+		dur, err := caddy.ParseDuration(d.Val())
+		if err != nil {
+			return d.Errf("parsing option '%s' duration: %v", optionName, err)
+		}
+		if optionName == "keepalive_interval" {
+			*k.interval = caddy.Duration(dur)
+		} else {
+			*k.idle = caddy.Duration(dur)
+		}
+	}
+	if k.parsed == nil {
+		k.parsed = make(map[string]bool)
+	}
+	k.parsed[optionName] = true
+	return nil
+}
+
+// parseCaddyfileNestedRoutes works like ParseCaddyfileNestedRoutes. If keepAlive isn't nil, it also parses
+// the TCP keepalive options of a server.
+func parseCaddyfileNestedRoutes(d *caddyfile.Dispenser, routes *RouteList, matchingTimeout *caddy.Duration, idleTimeout *caddy.Duration, keepAlive *keepAliveOptions) error {
 	var hasIdleTimeout, hasMatchingTimeout bool
 	matcherSetTokensByName, routeTokens := make(map[string][]caddyfile.Token), make([]caddyfile.Token, 0)
 	for nesting := d.Nesting(); d.NextBlock(nesting); {
@@ -108,6 +158,10 @@ func ParseCaddyfileNestedRoutes(d *caddyfile.Dispenser, routes *RouteList, match
 				return d.Errf("parsing option '%s' duration: %v", optionName, err)
 			}
 			*matchingTimeout, hasMatchingTimeout = caddy.Duration(dur), true
+		} else if keepAlive != nil && isKeepAliveOption(optionName) {
+			if err := keepAlive.parse(d, optionName); err != nil {
+				return err
+			}
 		} else if optionName == "route" {
 			routeTokens = append(routeTokens, d.NextSegment()...)
 		} else {
