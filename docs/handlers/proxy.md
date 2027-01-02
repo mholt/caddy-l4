@@ -19,6 +19,26 @@ endpoint), labeled by `upstream`:
 - `caddy_layer4_proxy_upstream_healthy` — gauge that is `1` when an upstream is healthy and `0` when it is down,
   as determined by active health checks.
 
+## Admin API
+
+The current status of active upstream peers is exposed on Caddy's admin API at
+`GET /layer4/proxy/upstreams` as a JSON array with one entry per peer:
+
+```json
+[
+  {
+    "address": "127.0.0.1:8080",
+    "num_requests": 1,
+    "fails": 0,
+    "healthy": true
+  }
+]
+```
+
+`num_requests` is the number of connections currently being proxied to the peer, `fails` is the
+number of recent passive health check failures, and `healthy` reflects whether active health checks
+currently consider the peer up.
+
 ## Syntax
 
 The handler has the following optional fields:
